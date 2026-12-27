@@ -192,6 +192,8 @@ server.listen(port, "0.0.0.0", () => {
   console.log(`playsmart-notify listening on ${port}`);
 });
 
-setInterval(() => {
-  drainNotices().catch((error) => console.error(error));
-}, 500);
+if (process.env.ALLOW_TEST_OVERRIDES !== "1") {
+  setInterval(() => {
+    drainNotices().catch((error) => console.error(error));
+  }, 500);
+}
