@@ -22,9 +22,19 @@ services:
         sync: false
       - key: SMTP_PASS
         sync: false
+      - key: SMTP_SECURE
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: NOTIFY_PUBLIC_URL
         sync: false
       - key: WHATSAPP_TOKEN
         sync: false

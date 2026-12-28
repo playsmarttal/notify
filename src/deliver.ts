@@ -13,6 +13,12 @@ export type NotifyPayload = {
   sender: string;
 };
 
+export type ChannelStatus = {
+  channel: NotifyChannel;
+  mode: ChannelMode;
+  reason: string | null;
+};
+
 const DEFAULT_RETRY_MS = 200;
 const MAX_ATTEMPTS = 3;
 const NOTIFY_TIMEOUT_MS = 8_000;
@@ -35,6 +41,14 @@ export function normalizeWhatsAppPhone(raw: string): string | null {
   return digits;
 }
 
+export function normalizeTelegramChatId(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  if (/^-?\d+$/.test(value)) return value;
+  if (/^@[A-Za-z0-9_]{5,}$/.test(value)) return value;
+  return null;
+}
+
 export function senderDomain(sender: string): string | null {
   const match = sender.trim().toLowerCase().match(/@([^>\s]+)>?$/);
   return match?.[1] ?? null;
@@ -47,13 +61,21 @@ export function canSendLiveResend(sender: string): boolean {
   return !PUBLIC_MAILBOX_DOMAINS.has(domain);
 }
 
+export function resolveEmailSender(payloadSender: string, env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.EMAIL_FROM?.trim() || env.SMTP_FROM?.trim() || "";
+  return override || payloadSender.trim();
+}
+
 export function isPermanentNotifyError(message: string): boolean {
   const text = message.toLowerCase();
   return (
     text.includes("not verified") ||
     text.includes("resend 403") ||
     text.includes("invalid `from`") ||
-    text.includes("invalid from")
+    text.includes("invalid from") ||
+    text.includes("אין נמעני") ||
+    text.includes("מזהה צ׳אט") ||
+    text.includes("דומיין מאומת")
   );
 }
 
@@ -65,6 +87,33 @@ export function channelMode(channel: NotifyChannel, env: NodeJS.ProcessEnv = pro
     return env.TELEGRAM_BOT_TOKEN?.trim() ? "live" : "simulated";
   }
   return env.WHATSAPP_TOKEN?.trim() && env.WHATSAPP_PHONE_NUMBER_ID?.trim() ? "live" : "simulated";
+}
+
+export function channelStatus(
+  channel: NotifyChannel,
+  env: NodeJS.ProcessEnv = process.env,
+): ChannelStatus {
+  const mode = channelMode(channel, env);
+  if (mode === "live") {
+    if (channel === "email" && !env.SMTP_HOST?.trim()) {
+      const from = env.EMAIL_FROM?.trim() || env.SMTP_FROM?.trim() || "";
+      if (from && !canSendLiveResend(from)) {
+        return {
+          channel,
+          mode: "simulated",
+          reason: "כתובת EMAIL_FROM אינה על דומיין מאומת",
+        };
+      }
+    }
+    return { channel, mode, reason: null };
+  }
+  if (channel === "email") {
+    return { channel, mode, reason: "חסרים SMTP_HOST או RESEND_API_KEY" };
+  }
+  if (channel === "telegram") {
+    return { channel, mode, reason: "חסר TELEGRAM_BOT_TOKEN" };
+  }
+  return { channel, mode, reason: "חסרים WHATSAPP_TOKEN ו-WHATSAPP_PHONE_NUMBER_ID" };
 }
 
 export function injectedFailure(channel: NotifyChannel, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -114,18 +163,21 @@ async function sendEmail(payload: NotifyPayload, env: NodeJS.ProcessEnv) {
   const mode = channelMode("email", env);
   if (mode === "simulated") return { mode, providerId: "simulated-email" };
 
+  const from = resolveEmailSender(payload.sender, env);
+
   if (env.SMTP_HOST?.trim()) {
+    const port = Number(env.SMTP_PORT || 587);
     const transporter = nodemailer.createTransport({
       host: env.SMTP_HOST,
-      port: Number(env.SMTP_PORT || 587),
-      secure: env.SMTP_SECURE === "1",
+      port,
+      secure: env.SMTP_SECURE === "1" || port === 465,
       auth: env.SMTP_USER ? { user: env.SMTP_USER, pass: env.SMTP_PASS ?? "" } : undefined,
       connectionTimeout: NOTIFY_TIMEOUT_MS,
       greetingTimeout: NOTIFY_TIMEOUT_MS,
       socketTimeout: NOTIFY_TIMEOUT_MS,
     });
     const info = await transporter.sendMail({
-      from: payload.sender,
+      from,
       to: payload.recipients.join(", "),
       subject: payload.subject,
       text: payload.body,
@@ -133,8 +185,8 @@ async function sendEmail(payload: NotifyPayload, env: NodeJS.ProcessEnv) {
     return { mode, providerId: String(info.messageId ?? "smtp") };
   }
 
-  if (!canSendLiveResend(payload.sender)) {
-    return { mode: "simulated" as const, providerId: "unverified-sender" };
+  if (!canSendLiveResend(from)) {
+    throw new Error("כתובת השולח אינה על דומיין מאומת");
   }
 
   const response = await fetch("https://api.resend.com/emails", {
@@ -144,7 +196,7 @@ async function sendEmail(payload: NotifyPayload, env: NodeJS.ProcessEnv) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      from: payload.sender,
+      from,
       to: payload.recipients,
       subject: payload.subject,
       text: payload.body,
@@ -160,13 +212,16 @@ async function sendEmail(payload: NotifyPayload, env: NodeJS.ProcessEnv) {
 
 async function sendTelegram(payload: NotifyPayload, env: NodeJS.ProcessEnv) {
   if (injectedFailure("telegram", env)) throw new Error("injected telegram failure");
-  if (payload.recipients.length === 0) throw new Error("אין נמעני טלגרם");
+  const chatIds = payload.recipients
+    .map((item) => normalizeTelegramChatId(item))
+    .filter((item): item is string => Boolean(item));
+  if (chatIds.length === 0) throw new Error("אין נמעני טלגרם");
   const mode = channelMode("telegram", env);
   if (mode === "simulated") return { mode, providerId: "simulated-telegram" };
 
   const token = env.TELEGRAM_BOT_TOKEN!.trim();
   const text = noticeText(payload.subject, payload.body);
-  for (const chatId of payload.recipients) {
+  for (const chatId of chatIds) {
     const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

@@ -2,13 +2,25 @@ import { createServer } from "node:http";
 import postgres from "postgres";
 import { requireServiceToken } from "@playsmart/contract";
 import {
-  channelMode,
+  channelStatus,
   deliverChannel,
   NOTIFY_CHANNELS,
+  resolveEmailSender,
   withNotifyRetry,
   type NotifyChannel,
   type NotifyPayload,
 } from "./deliver.ts";
+import {
+  chatIdFromUpdate,
+  commandFromUpdate,
+  mergeChatIds,
+  registerTelegramWebhook,
+  removeChatId,
+  sendTelegramText,
+  telegramBotInfo,
+  webhookSecretOk,
+  type TelegramUpdate,
+} from "./telegram.ts";
 
 const port = Number(process.env.PORT ?? 3010);
 
@@ -63,16 +75,12 @@ async function deliverRow(row: OutboundRow, env: NodeJS.ProcessEnv) {
   try {
     const delivered = await withNotifyRetry(() => deliverChannel(payload, env));
     const status = delivered.value.mode === "live" ? "sent" : "simulated";
-    const error =
-      delivered.value.providerId === "unverified-sender"
-        ? "כתובת השולח אינה על דומיין מאומת. ההודעה נרשמה כהדמיה."
-        : null;
     await sql`
       update outbound_messages
-      set status = ${status}, attempts = ${delivered.attempts}, error = ${error}
+      set status = ${status}, attempts = ${delivered.attempts}, error = ${null}
       where id = ${row.id}
     `;
-    return { status, error };
+    return { status, error: null };
   } catch (error) {
     const message = error instanceof Error ? error.message : "notify failed";
     await sql`
@@ -129,7 +137,7 @@ async function replay(payload: NotifyPayload) {
     values (
       ${payload.kind},
       ${payload.channel},
-      ${payload.sender || process.env.EMAIL_SENDER || "warehouse@playsmart.local"},
+      ${payload.sender || process.env.EMAIL_FROM || process.env.EMAIL_SENDER || "warehouse@playsmart.local"},
       ${payload.recipients.join(", ")},
       ${payload.subject},
       ${payload.body},
@@ -139,6 +147,39 @@ async function replay(payload: NotifyPayload) {
     returning id, kind, channel, sender, recipients, subject, body
   `;
   return deliverRow(row, process.env);
+}
+
+async function readTelegramChatIds() {
+  const [row] = await sql<{ value: string }[]>`
+    select value from settings where key = 'telegram_chat_ids' limit 1
+  `;
+  return row?.value ?? "";
+}
+
+async function writeTelegramChatIds(value: string) {
+  await sql`
+    insert into settings (key, value)
+    values ('telegram_chat_ids', ${value})
+    on conflict (key) do update set value = ${value}, updated_at = now()
+  `;
+}
+
+async function handleTelegramWebhook(update: TelegramUpdate) {
+  const chatId = chatIdFromUpdate(update);
+  const command = commandFromUpdate(update);
+  if (!chatId || !command) return { ok: true, ignored: true };
+  const current = await readTelegramChatIds();
+  if (command === "start") {
+    await writeTelegramChatIds(mergeChatIds(current, chatId));
+    await sendTelegramText(
+      chatId,
+      "הצ׳אט נרשם להתראות המחסן. לשליחה חוזרת שלחו /start. לביטול שלחו /stop.",
+    ).catch((error) => console.error(error));
+    return { ok: true, chatId, registered: true };
+  }
+  await writeTelegramChatIds(removeChatId(current, chatId));
+  await sendTelegramText(chatId, "הצ׳אט הוסר מהתראות המחסן.").catch((error) => console.error(error));
+  return { ok: true, chatId, registered: false };
 }
 
 function readBody(req: import("node:http").IncomingMessage): Promise<string> {
@@ -162,11 +203,26 @@ const server = createServer(async (req, res) => {
       send(res, 200, { ok: true, service: "playsmart-notify" });
       return;
     }
+    if (req.method === "POST" && url.pathname === "/telegram/webhook") {
+      const secret = req.headers["x-telegram-bot-api-secret-token"];
+      if (!webhookSecretOk(Array.isArray(secret) ? secret[0] : secret)) {
+        send(res, 401, { error: "Invalid Telegram webhook secret" });
+        return;
+      }
+      const update = JSON.parse((await readBody(req)) || "{}") as TelegramUpdate;
+      send(res, 200, await handleTelegramWebhook(update));
+      return;
+    }
     requireServiceToken({ headers: { get: (name) => req.headers[name] as string | undefined ?? null } });
     if (req.method === "GET" && url.pathname === "/status") {
       send(res, 200, {
-        channels: NOTIFY_CHANNELS.map((channel) => ({ channel, mode: channelMode(channel) })),
+        channels: NOTIFY_CHANNELS.map((channel) => channelStatus(channel)),
+        emailFrom: resolveEmailSender(process.env.EMAIL_SENDER || "warehouse@playsmart.local"),
       });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/telegram/bot") {
+      send(res, 200, await telegramBotInfo());
       return;
     }
     if (req.method === "POST" && url.pathname === "/drain") {
@@ -190,6 +246,9 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`playsmart-notify listening on ${port}`);
+  if (process.env.ALLOW_TEST_OVERRIDES !== "1") {
+    registerTelegramWebhook().catch((error) => console.error(error));
+  }
 });
 
 if (process.env.ALLOW_TEST_OVERRIDES !== "1") {

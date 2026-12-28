@@ -31,6 +31,8 @@ test("GET /health reports the service name", async () => {
       ...process.env,
       PORT: String(port),
       SERVICE_TOKEN: process.env.SERVICE_TOKEN ?? "ci-service-token",
+      ALLOW_TEST_OVERRIDES: "1",
+      DATABASE_URL: process.env.DATABASE_URL ?? "postgres://postgres:postgres@127.0.0.1:5432/wms",
     },
   });
   try {
