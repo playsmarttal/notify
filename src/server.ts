@@ -141,6 +141,24 @@ async function replay(payload: NotifyPayload) {
   return deliverRow(row, process.env);
 }
 
+/**
+ * Sends one email and saves nothing: no message row and no dead letter. For
+ * sign-in links, which staff could otherwise read on the notices screen.
+ */
+async function sendPrivate(input: { sender?: string; to: string; subject: string; body: string }) {
+  const { value } = await withNotifyRetry(() =>
+    deliverChannel({
+      kind: "private",
+      channel: "email",
+      recipients: [input.to],
+      subject: input.subject,
+      body: input.body,
+      sender: input.sender || process.env.EMAIL_SENDER || "warehouse@playsmart.local",
+    }),
+  );
+  return { status: value.mode === "live" && value.providerId !== "unverified-sender" ? "sent" : "simulated" };
+}
+
 function readBody(req: import("node:http").IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -174,6 +192,10 @@ const server = createServer(async (req, res) => {
       const body = raw ? (JSON.parse(raw) as { fail?: string }) : {};
       const allowFail = process.env.ALLOW_TEST_OVERRIDES === "1";
       send(res, 200, { processed: await drainNotices(allowFail ? body.fail : undefined) });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/send-private") {
+      send(res, 200, await sendPrivate(JSON.parse(await readBody(req))));
       return;
     }
     if (req.method === "POST" && url.pathname === "/replay") {
