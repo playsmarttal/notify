@@ -9,6 +9,7 @@ import {
   type NotifyChannel,
   type NotifyPayload,
 } from "./deliver.ts";
+import { botName, findChat } from "./telegram.ts";
 
 const port = Number(process.env.PORT ?? 3010);
 
@@ -192,6 +193,15 @@ const server = createServer(async (req, res) => {
       const body = raw ? (JSON.parse(raw) as { fail?: string }) : {};
       const allowFail = process.env.ALLOW_TEST_OVERRIDES === "1";
       send(res, 200, { processed: await drainNotices(allowFail ? body.fail : undefined) });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/telegram/bot") {
+      send(res, 200, { username: await botName() });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/telegram/find") {
+      const { code } = JSON.parse(await readBody(req)) as { code: string };
+      send(res, 200, { chat: await findChat(code) });
       return;
     }
     if (req.method === "POST" && url.pathname === "/send-private") {
