@@ -1,29 +1,40 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { botName, findChat } from "../src/telegram.ts";
+import { botName, isFromTelegram, registerWebhook, startedFrom, webhookSecret } from "../src/telegram.ts";
 
-const env = { TELEGRAM_BOT_TOKEN: "1:secret" } as NodeJS.ProcessEnv;
-const CODE = "abcdefghijklmnop";
+const env = { TELEGRAM_BOT_TOKEN: "1:secret", RENDER_EXTERNAL_URL: "https://notify.test" } as NodeJS.ProcessEnv;
+const CODE = "abcdefghijklmnopqrstuvwx";
 
-function answer(t: { mock: { method: typeof import("node:test").mock.method } }, result: unknown, ok = true) {
-  t.mock.method(globalThis, "fetch", async () => Response.json({ ok, result, description: ok ? undefined : "Conflict" }, { status: ok ? 200 : 409 }));
-}
-
-test("finds the person or group that opened the link", async (t) => {
-  answer(t, [
-    { message: { text: `/start ${CODE}`, chat: { id: 7, first_name: "Dana" } } },
-    { message: { text: "/start another-code-1234", chat: { id: 8, first_name: "Noa" } } },
-    { edited_message: {} },
-  ]);
-  assert.deepEqual(await findChat(CODE, env), { id: "7", name: "Dana" });
-  answer(t, [{ message: { text: `/start@bot ${CODE}`, chat: { id: -100, title: "Warehouse" } } }]);
-  assert.deepEqual(await findChat(CODE, env), { id: "-100", name: "Warehouse" });
+test("reads who opened a link, in a private chat and in a group", () => {
+  const codeHash = createHash("sha256").update(CODE).digest("hex");
+  const from = (text: string, chat: Record<string, unknown>) => startedFrom({ message: { text, chat } } as never);
+  assert.deepEqual(from(`/start ${CODE}`, { id: 7, first_name: "Dana", last_name: "Levi" }), { codeHash, chatId: "7", name: "Dana Levi" });
+  assert.deepEqual(from(`/start@bot ${CODE}`, { id: -100, title: "Warehouse" }), { codeHash, chatId: "-100", name: "Warehouse" });
+  for (const text of [CODE, "/start", "/start short", `/stop ${CODE}`, `/start ${CODE} more`]) {
+    assert.equal(from(text, { id: 9, first_name: "X" }), null);
+  }
+  assert.equal(startedFrom({}), null);
 });
 
-test("nobody is found before the link is opened, or from other messages", async (t) => {
-  answer(t, [{ message: { text: CODE, chat: { id: 9, first_name: "X" } } }]);
-  assert.equal(await findChat(CODE, env), null);
-  await assert.rejects(findChat("short", env));
+test("accepts only messages with Telegram's secret", () => {
+  assert.equal(isFromTelegram(webhookSecret(env), env), true);
+  for (const wrong of [undefined, "", "x", webhookSecret({ TELEGRAM_BOT_TOKEN: "2:other" } as NodeJS.ProcessEnv)]) {
+    assert.equal(isFromTelegram(wrong, env), false);
+  }
+  assert.equal(isFromTelegram("x", {} as NodeJS.ProcessEnv), false);
+});
+
+test("registers its own address, and only with a bot", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push(String(init.body));
+    return Response.json({ ok: true, result: true });
+  });
+  assert.equal(await registerWebhook(env), true);
+  assert.equal(JSON.parse(calls[0]).url, "https://notify.test/telegram/webhook");
+  assert.equal(await registerWebhook({ RENDER_EXTERNAL_URL: "https://notify.test" } as NodeJS.ProcessEnv), false);
+  assert.equal(calls.length, 1);
 });
 
 test("without a bot there is no name, and errors never show the token", async (t) => {
