@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { botName, isFromTelegram, registerWebhook, startedFrom, webhookSecret } from "../src/telegram.ts";
+import { botName, isFromTelegram, questionFrom, registerWebhook, splitText, startedFrom, webhookSecret } from "../src/telegram.ts";
 
 const env = { TELEGRAM_BOT_TOKEN: "1:secret", RENDER_EXTERNAL_URL: "https://notify.test" } as NodeJS.ProcessEnv;
 const CODE = "abcdefghijklmnopqrstuvwx";
@@ -43,4 +43,21 @@ test("without a bot there is no name, and errors never show the token", async (t
     throw new Error("connect https://api.telegram.org/bot1:secret/getMe");
   });
   await assert.rejects(botName(env), (error: Error) => !error.message.includes("secret"));
+});
+
+test("passes on private messages, but not links or groups", () => {
+  const from = (text: string | undefined, type = "private") =>
+    questionFrom({ update_id: 1, message: { text, chat: { id: 7, type } } });
+  assert.deepEqual(from(" כמה יש? "), { updateId: 1, chatId: 7, text: "כמה יש?" });
+  assert.deepEqual(from("/start"), { updateId: 1, chatId: 7, text: "/start" });
+  assert.deepEqual(from(undefined), { updateId: 1, chatId: 7, text: null });
+  assert.equal(from(`/start ${CODE}`), null);
+  assert.equal(from("כמה יש?", "group"), null);
+  assert.equal(questionFrom({ update_id: 1 }), null);
+});
+
+test("cuts long answers between lines", () => {
+  assert.deepEqual(splitText("aaaa\nbbbb", 6), ["aaaa", "bbbb"]);
+  assert.deepEqual(splitText("abcdefgh", 3), ["abc", "def", "gh"]);
+  assert.deepEqual(splitText("  "), []);
 });

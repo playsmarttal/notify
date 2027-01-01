@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import postgres from "postgres";
-import { requireServiceToken } from "@playsmart/contract";
+import { requireServiceToken, serviceJson, warehouseBaseUrl } from "@playsmart/contract";
 import {
   channelMode,
   deliverChannel,
@@ -9,7 +9,17 @@ import {
   type NotifyChannel,
   type NotifyPayload,
 } from "./deliver.ts";
-import { botName, isFromTelegram, registerWebhook, reply, startedFrom, type Update } from "./telegram.ts";
+import {
+  botName,
+  isFromTelegram,
+  questionFrom,
+  registerWebhook,
+  reply,
+  showTyping,
+  startedFrom,
+  type Question,
+  type Update,
+} from "./telegram.ts";
 
 const port = Number(process.env.PORT ?? 3010);
 
@@ -196,6 +206,30 @@ async function connectChat(update: Update) {
   ).catch((error) => console.error("telegram answer was not sent", error));
 }
 
+/** Long enough for a sleeping warehouse service to wake up and for a slow answer. */
+const ANSWER_MS = 150_000;
+
+/** The warehouse knows who this is and what they may see. This service only carries the words. */
+async function passQuestion(question: Question) {
+  const chatId = String(question.chatId);
+  void showTyping(chatId);
+  // Telegram shows "typing" for about five seconds at a time.
+  const typing = setInterval(() => void showTyping(chatId), 4500);
+  try {
+    const { text } = await serviceJson<{ text: string | null }>(`${warehouseBaseUrl()}/api/agent/ask`, {
+      method: "POST",
+      body: JSON.stringify(question),
+      signal: AbortSignal.timeout(ANSWER_MS),
+    });
+    if (text) await reply(chatId, text);
+  } catch (error) {
+    console.error("question was not answered", error instanceof Error ? error.message : error);
+    await reply(chatId, "לא הצלחתי לענות כרגע. נסו שוב בעוד רגע.").catch(() => undefined);
+  } finally {
+    clearInterval(typing);
+  }
+}
+
 function readBody(req: import("node:http").IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -223,8 +257,12 @@ const server = createServer(async (req, res) => {
         send(res, 401, { error: "not from Telegram" });
         return;
       }
-      await connectChat(JSON.parse(await readBody(req)) as Update);
+      const update = JSON.parse(await readBody(req)) as Update;
+      await connectChat(update);
       send(res, 200, { ok: true });
+      // After the answer to Telegram, which would otherwise send the message again.
+      const question = process.env.WAREHOUSE_URL?.trim() ? questionFrom(update) : null;
+      if (question) void passQuestion(question);
       return;
     }
     requireServiceToken({ headers: { get: (name) => req.headers[name] as string | undefined ?? null } });
@@ -263,6 +301,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`playsmart-notify listening on ${port}`);
+  if (!process.env.WAREHOUSE_URL?.trim()) console.log("questions to the bot are off: WAREHOUSE_URL is not set");
   registerWebhook().catch((error) => console.error("telegram webhook was not set", error));
 });
 
