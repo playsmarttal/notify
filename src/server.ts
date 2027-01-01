@@ -9,7 +9,7 @@ import {
   type NotifyChannel,
   type NotifyPayload,
 } from "./deliver.ts";
-import { botName, findChat } from "./telegram.ts";
+import { botName, isFromTelegram, registerWebhook, reply, startedFrom, type Update } from "./telegram.ts";
 
 const port = Number(process.env.PORT ?? 3010);
 
@@ -160,6 +160,42 @@ async function sendPrivate(input: { sender?: string; to: string; subject: string
   return { status: value.mode === "live" && value.providerId !== "unverified-sender" ? "sent" : "simulated" };
 }
 
+/**
+ * Saves who opened one of our links. Each link works once. A link made for a
+ * user also saves the ID on that user, so nobody has to type it.
+ */
+async function connectChat(update: Update) {
+  const started = startedFrom(update);
+  if (!started) return;
+  const connected = await sql.begin(async (tx) => {
+    const [link] = await tx<{ user_id: string | null }[]>`
+      update telegram_links
+      set chat_id = ${started.chatId}, chat_name = ${started.name}, used_at = now()
+      where code_hash = ${started.codeHash} and used_at is null and expires_at > now()
+      returning user_id
+    `;
+    if (link?.user_id) {
+      const saved = await tx`
+        insert into user_details (user_id, telegram)
+        select id, ${started.chatId} from users where id = ${link.user_id} and active
+        on conflict (user_id) do update set telegram = excluded.telegram, updated_at = now()
+        returning user_id
+      `;
+      if (saved.length === 0) return false;
+      await tx`
+        insert into audit_events (user_id, action, entity_type, entity_id, detail)
+        values (${link.user_id}, 'telegram_connected', 'user', ${link.user_id}, ${started.name})
+      `;
+    }
+    return Boolean(link);
+  });
+  // Already saved, so an answer that fails must not make Telegram send the message again.
+  await reply(
+    started.chatId,
+    connected ? "החיבור הצליח. התראות המחסן יגיעו לכאן." : "הקישור כבר נוצל או שפג תוקפו. בקשו קישור חדש ממנהל המערכת.",
+  ).catch((error) => console.error("telegram answer was not sent", error));
+}
+
 function readBody(req: import("node:http").IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -181,6 +217,16 @@ const server = createServer(async (req, res) => {
       send(res, 200, { ok: true, service: "playsmart-notify" });
       return;
     }
+    // Telegram cannot send our service token. It sends its own secret instead.
+    if (req.method === "POST" && url.pathname === "/telegram/webhook") {
+      if (!isFromTelegram(req.headers["x-telegram-bot-api-secret-token"] as string | undefined)) {
+        send(res, 401, { error: "not from Telegram" });
+        return;
+      }
+      await connectChat(JSON.parse(await readBody(req)) as Update);
+      send(res, 200, { ok: true });
+      return;
+    }
     requireServiceToken({ headers: { get: (name) => req.headers[name] as string | undefined ?? null } });
     if (req.method === "GET" && url.pathname === "/status") {
       send(res, 200, {
@@ -197,11 +243,6 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/telegram/bot") {
       send(res, 200, { username: await botName() });
-      return;
-    }
-    if (req.method === "POST" && url.pathname === "/telegram/find") {
-      const { code } = JSON.parse(await readBody(req)) as { code: string };
-      send(res, 200, { chat: await findChat(code) });
       return;
     }
     if (req.method === "POST" && url.pathname === "/send-private") {
@@ -222,6 +263,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`playsmart-notify listening on ${port}`);
+  registerWebhook().catch((error) => console.error("telegram webhook was not set", error));
 });
 
 if (process.env.ALLOW_TEST_OVERRIDES !== "1") {
