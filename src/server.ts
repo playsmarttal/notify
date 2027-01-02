@@ -206,12 +206,21 @@ async function connectChat(update: Update) {
   ).catch((error) => console.error("telegram answer was not sent", error));
 }
 
+const questionsOn = () => Boolean(process.env.WAREHOUSE_URL?.trim());
+
 /** Long enough for a sleeping warehouse service to wake up and for a slow answer. */
 const ANSWER_MS = 150_000;
 
 /** The warehouse knows who this is and what they may see. This service only carries the words. */
 async function passQuestion(question: Question) {
   const chatId = String(question.chatId);
+  if (!questionsOn()) {
+    console.error("question was not answered: WAREHOUSE_URL is not set");
+    await reply(chatId, "קיבלתי, אבל מענה לשאלות עדיין לא הופעל. ההתראות ממשיכות להגיע לכאן.").catch((error) =>
+      console.error("telegram answer was not sent", error),
+    );
+    return;
+  }
   void showTyping(chatId);
   // Telegram shows "typing" for about five seconds at a time.
   const typing = setInterval(() => void showTyping(chatId), 4500);
@@ -248,7 +257,14 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
     if (req.method === "GET" && url.pathname === "/health") {
-      send(res, 200, { ok: true, service: "playsmart-notify" });
+      // Shows which version is live and what is switched on. Never the values themselves.
+      send(res, 200, {
+        ok: true,
+        service: "playsmart-notify",
+        version: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
+        telegram: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+        questions: questionsOn(),
+      });
       return;
     }
     // Telegram cannot send our service token. It sends its own secret instead.
@@ -261,7 +277,7 @@ const server = createServer(async (req, res) => {
       await connectChat(update);
       send(res, 200, { ok: true });
       // After the answer to Telegram, which would otherwise send the message again.
-      const question = process.env.WAREHOUSE_URL?.trim() ? questionFrom(update) : null;
+      const question = questionFrom(update);
       if (question) void passQuestion(question);
       return;
     }
@@ -301,7 +317,7 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`playsmart-notify listening on ${port}`);
-  if (!process.env.WAREHOUSE_URL?.trim()) console.log("questions to the bot are off: WAREHOUSE_URL is not set");
+  if (!questionsOn()) console.log("questions to the bot are off: WAREHOUSE_URL is not set");
   registerWebhook().catch((error) => console.error("telegram webhook was not set", error));
 });
 
