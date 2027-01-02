@@ -24,6 +24,9 @@ services:
         sync: false
       - key: RESEND_API_KEY
         sync: false
+      # The wms address. Without it the bot sends alerts but does not answer questions.
+      - key: WAREHOUSE_URL
+        sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: WHATSAPP_TOKEN

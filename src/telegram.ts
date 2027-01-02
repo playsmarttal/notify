@@ -2,8 +2,8 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 const CODE = /^[A-Za-z0-9_-]{16,64}$/;
 
-type Chat = { id: number; title?: string; first_name?: string; last_name?: string; username?: string };
-export type Update = { message?: { text?: string; chat: Chat } };
+type Chat = { id: number; type?: string; title?: string; first_name?: string; last_name?: string; username?: string };
+export type Update = { update_id?: number; message?: { text?: string; chat: Chat } };
 
 async function call<T>(method: string, params: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<T> {
   const token = env.TELEGRAM_BOT_TOKEN!.trim();
@@ -68,7 +68,36 @@ export function startedFrom(update: Update): { codeHash: string; chatId: string;
   };
 }
 
+export type Question = { updateId: number; chatId: number; text: string | null };
+
+/** A message for the warehouse to answer. Only in a private chat: in a group, everyone would read the answer. */
+export function questionFrom(update: Update): Question | null {
+  const message = update.message;
+  if (!message || message.chat.type !== "private" || update.update_id === undefined || startedFrom(update)) return null;
+  return { updateId: update.update_id, chatId: message.chat.id, text: message.text?.trim() || null };
+}
+
+/** Telegram refuses longer messages. */
+const MAX_TEXT = 4000;
+
+/** Long answers are cut between lines where possible. */
+export function splitText(text: string, max = MAX_TEXT): string[] {
+  const parts: string[] = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    const line = rest.lastIndexOf("\n", max);
+    const cut = line > max / 2 ? line : max;
+    parts.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  return rest ? [...parts, rest] : parts;
+}
+
 /** Answers in the chat that wrote to the bot. */
 export async function reply(chatId: string, text: string, env: NodeJS.ProcessEnv = process.env) {
-  await call("sendMessage", { chat_id: chatId, text }, env);
+  for (const part of splitText(text)) await call("sendMessage", { chat_id: chatId, text: part }, env);
+}
+
+export async function showTyping(chatId: string, env: NodeJS.ProcessEnv = process.env) {
+  await call("sendChatAction", { chat_id: chatId, action: "typing" }, env).catch(() => undefined);
 }
